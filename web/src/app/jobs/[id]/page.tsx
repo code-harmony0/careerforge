@@ -18,6 +18,7 @@ import { pipelineQuery } from "@/lib/pipeline-navigation.mjs";
 import { HeroGlow } from "@/components/hero-glow";
 import { Badge } from "@/components/ui/badge";
 import { SaveContactForm } from "@/components/save-contact-form";
+import { CoverAnswers } from "@/components/jobs/cover-answers";
 
 export default function JobPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
@@ -154,6 +155,8 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           )}
         </div>
       )}
+
+      {job.kind === "cover" && <CoverAnswers brief={job.brief} />}
 
       {job.text && (
         <div className="mt-8">

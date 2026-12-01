@@ -1,5 +1,8 @@
 "use client";
 
+import { useEffect, useState } from "react";
+import { PanelLeftClose, PanelLeftOpen, MoveHorizontal } from "lucide-react";
+import { cycleWidth } from "@/lib/appearance"; // same store as the Config page; ignored until saved settings have loaded
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/cn";
@@ -22,6 +25,23 @@ import { visibleNavItems, isActivePath } from "@/lib/nav-items";
 
 export function AppShell({ children, followupsEnabled }: { children: React.ReactNode; followupsEnabled: boolean }) {
   const pathname = usePathname();
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    try {
+      setCollapsed(localStorage.getItem("career-ops:sidebar") === "hidden");
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  const toggleSidebar = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      localStorage.setItem("career-ops:sidebar", next ? "hidden" : "shown");
+    } catch {
+      /* ignore */
+    }
+  };
   return (
     <JobsProvider>
       <PipelineProvider>
@@ -35,13 +55,21 @@ export function AppShell({ children, followupsEnabled }: { children: React.React
       </a>
       <MobileNav followupsEnabled={followupsEnabled} />
       <div className="flex min-h-screen">
-        <aside className="ambient-glow sticky top-0 hidden print:hidden h-screen w-60 shrink-0 flex-col overflow-y-auto border-r border-border bg-surface/30 p-4 md:flex">
+        <aside className={cn("ambient-glow sticky top-0 hidden print:hidden h-screen w-60 shrink-0 flex-col overflow-y-auto border-r border-border bg-surface/30 p-4", !collapsed && "md:flex")}>
           <Link href="/" className="mb-8 flex items-center gap-2.5 px-1">
             <CoMark size={32} />
             <span className={`${instrumentSerif.className} relative -top-px text-2xl font-normal tracking-tight text-landing`}>
               career-ops
             </span>
           </Link>
+          <div className="mb-4 flex items-center gap-1 px-1">
+            <button type="button" onClick={toggleSidebar} aria-label="Hide sidebar" title="Hide sidebar" className="rounded-md p-2 text-muted hover:bg-surface-hover hover:text-foreground">
+              <PanelLeftClose className="size-4" />
+            </button>
+            <button type="button" onClick={cycleWidth} aria-label="Change page width" title="Page width: small / medium / full" className="rounded-md p-2 text-muted hover:bg-surface-hover hover:text-foreground">
+              <MoveHorizontal className="size-4" />
+            </button>
+          </div>
           <CommandPalette followupsEnabled={followupsEnabled} />
           <nav className="flex flex-col gap-1">
             {visibleNavItems(followupsEnabled).map(({ href, label, icon: Icon, chip }) => {
@@ -76,20 +104,13 @@ export function AppShell({ children, followupsEnabled }: { children: React.React
             <ThemeToggle showLabel />
           </div>
         </aside>
-        {/* overflow-x-CLIP, not hidden. `hidden` makes this a scroll container
-            on BOTH axes, and position:sticky then resolves against a box that
-            never scrolls — which silently killed every sticky header and TOC
-            rail inside the app (the interview document reader was where it
-            finally showed up). `clip` clips exactly the same overflow without
-            creating the scroll container.
-
-            min-w-0 is the other half: a flex item defaults to min-width:auto,
-            i.e. it refuses to shrink below its content's min-content width. One
-            wide table anywhere inside therefore set the whole app's minimum
-            width, and every phone got a horizontally clipped page — /pipeline
-            measured 903px against a 390px viewport. With min-w-0 the table
-            scrolls inside its own overflow-x-auto container, which is what that
-            container was always for. */}
+        {collapsed && (
+          <button type="button" onClick={toggleSidebar} aria-label="Show sidebar" title="Show sidebar"
+            className="fixed left-3 top-3 z-30 hidden rounded-md border border-border bg-surface p-2 text-muted hover:text-foreground md:block print:hidden">
+            <PanelLeftOpen className="size-4" />
+          </button>
+        )}
+        {/* overflow-x-CLIP, not hidden: preserves position:sticky while min-w-0 prevents wide tables from blowing out mobile width. */}
         <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 overflow-x-clip focus:outline-none">{children}</main>
         <div className="print:hidden">
           <AssistantConsole />

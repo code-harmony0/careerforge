@@ -14,7 +14,7 @@ export const maxDuration = 300; // a Chromium render, no agent
 //
 // /api/run's pdf branch saves the CV, then stops WITHOUT rendering when the
 // generated CV asserts competencies cv.md does not support (modes/pdf.md step
-// 14a's headless equivalent — a spawnHeadlessCli agent has no channel to be
+// 14a's headless equivalent — a headless agent has no channel to be
 // asked on). The saved HTML is still on disk; this applies the user's per-item
 // decisions to it and renders.
 //

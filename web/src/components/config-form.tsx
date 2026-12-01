@@ -12,6 +12,7 @@ import { cn } from "@/lib/cn";
 import { CadenceSettings } from "@/components/followups/cadence-settings";
 import { LocationSettings } from "@/components/location-settings";
 import { MarketSettings } from "@/components/market-settings";
+import { PageFormatSettings } from "@/components/page-format-settings";
 import { TemplatesSection } from "@/components/templates/templates-section";
 import { persistCliId, readSavedCliId } from "@/lib/saved-cli";
 import { keepIfInstalled, pickDefaultInstalled } from "@/lib/cli-pick.mjs";
@@ -303,6 +304,8 @@ export function ConfigForm() {
       <CadenceSettings />
       <LocationSettings />
       <MarketSettings />
+
+      <PageFormatSettings />
 
       <TemplatesSection kind="cv" />
 

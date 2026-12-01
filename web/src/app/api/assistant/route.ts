@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { buildConversationContext } from "@/lib/assistant-history.mjs";
+import { spillOversizedPrompt } from "@/lib/oversized-prompt.mjs";
 import { spawnHeadlessCli } from "@/lib/spawn-cli.mjs";
 import { cliSubstitutionNotice, cliUnavailableError, resolveCliOrFallback } from "@/lib/clis";
 import { careerOpsRoot, readMemory, doctorState, rootScript } from "@/lib/career-ops";
@@ -12,6 +13,7 @@ import { fencingReport } from "@/lib/cli-fencing.mjs";
 import { saveChatImage, deleteChatImage } from "@/lib/chat-attachment.mjs";
 import { readPersonalizationState } from "@/lib/personalization-file.mjs";
 import { readJsonObject } from "@/lib/json-body";
+import { createKimiStderrFilter } from "@/lib/run-cli-support.mjs";
 
 // Deny list DERIVED, never hand-written: every one of the six advisor argvs
 // that spelled its own omitted MultiEdit, which --permission-mode acceptEdits
@@ -130,10 +132,10 @@ export async function POST(req: Request) {
   // files directly. Scope its tools so it can advise (read) but not blind-write.
   // allowedTools must be COMMA-separated; disallowedTools is the hard guardrail
   // so the advisor can read (and WebFetch) but never blind-writes or shells out.
-  const args = isClaude
+  const argsFor = (p: string) => (isClaude
     ? [
         "-p",
-        prompt,
+        p,
         "--output-format",
         "stream-json",
         "--verbose",
@@ -150,20 +152,37 @@ export async function POST(req: Request) {
         "--disallowedTools",
         ADVISOR_SCOPE.disallowed,
       ]
-    : spec.args(prompt);
+    : spec.args(p));
 
   // The advisor reads and fetches but must never write — the same intent the
   // Claude branch spells as Read,WebFetch,Glob,Grep with Bash/Write/Edit denied.
   // networkReadOnly, not localReadOnly, because WebFetch is in that allow list.
   let child;
+  let spill: ReturnType<typeof spillOversizedPrompt> | undefined;
   try {
+    // This prompt is preamble + up to 24 messages / 24,000 characters of history
+    // + 8,000 of earlier excerpts + memory + page context + the message. On a
+    // filled profile that reaches the Windows 32,767-unit command-line cap, so the
+    // spawn failed with an opaque ENAMETOOLONG: this was the one CLI route that
+    // still built its argv from an unbounded prompt (every sibling spills —
+    // /api/run #6743, the apply planner #7150, cv/ingest, explore/ai). A launch
+    // that would not fit gets the prompt in a file under the data root and a
+    // pointer in argv; a prompt that fits is passed as before.
+    spill = spillOversizedPrompt({
+      prompt,
+      buildArgs: argsFor,
+      binPath,
+      fencing: { cliId, capabilities: CAPS.networkReadOnly },
+      root: careerOpsRoot(),
+    });
     child = spawnHeadlessCli(
       binPath,
-      args,
+      spill.args,
       { cwd: careerOpsRoot(), env: process.env },
       { cliId, capabilities: CAPS.networkReadOnly },
     );
   } catch (e) {
+    spill?.cleanup?.();
     // Fencing refuses an argv that contradicts the capability record. Report it
     // in this route's own error shape rather than letting the throw escape POST
     // as an unhandled rejection and an unstructured 500.
@@ -192,6 +211,9 @@ export async function POST(req: Request) {
           closed = true;
           if (killer) clearTimeout(killer);
           if (imagePath) deleteChatImage(imagePath); // scratch file, done once the agent has read it
+          // The spilled prompt file holds the conversation; it must not outlive
+          // the response.
+          spill?.cleanup?.();
           try {
             controller.close();
           } catch {
@@ -222,7 +244,10 @@ export async function POST(req: Request) {
 
       if (imageWarning) emit(imageWarning);
 
-      child.stdout.on("data", (d: Buffer) => {
+      const kimiStderr = cliId === "kimi" ? createKimiStderrFilter() : null;
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d: string) => {
         if (closed) return;
         if (!isClaude) {
           emit(d.toString());
@@ -246,8 +271,13 @@ export async function POST(req: Request) {
           }
         }
       });
-      child.stderr.on("data", (d: Buffer) => {
+      child.stderr.on("data", (d: string) => {
         const s = d.toString();
+        if (kimiStderr) {
+          const errors = kimiStderr.push(s);
+          if (errors) safeEnqueue(`\n[${spec.name}] ${errors}\n`);
+          return;
+        }
         if (/error|not found|denied|fatal/i.test(s)) {
           safeEnqueue(`\n[${spec.name}] ${s.trim()}\n`);
         }
@@ -257,6 +287,8 @@ export async function POST(req: Request) {
         safeClose();
       });
       child.on("close", () => {
+        const kimiTail = kimiStderr?.flush();
+        if (kimiTail) safeEnqueue(`\n[${spec.name}] ${kimiTail}\n`);
         if (!emitted) {
           safeEnqueue("_(no output — is the CLI authenticated?)_");
         }
@@ -267,6 +299,9 @@ export async function POST(req: Request) {
       closed = true;
       if (killer) clearTimeout(killer);
       if (imagePath) deleteChatImage(imagePath);
+      // A client that disconnects never reaches safeClose, so the spilled prompt
+      // is cleaned up here too.
+      spill?.cleanup?.();
       try {
         child.kill("SIGTERM");
       } catch {

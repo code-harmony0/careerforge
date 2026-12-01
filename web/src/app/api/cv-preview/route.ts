@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { NextRequest } from "next/server";
 import { resolveCli } from "@/lib/clis";
+import { spillOversizedPrompt } from "@/lib/oversized-prompt.mjs";
 import { spawnHeadlessCli } from "@/lib/spawn-cli.mjs";
 import { CAPS } from "@/lib/worker-capabilities.mjs";
 import { claudeCliArgs } from "@/lib/claude-invocation.mjs";
@@ -123,6 +124,7 @@ export async function POST(req: Request) {
   // is not a fault, and the client turns this into the in-progress state.
   if (isGenerating(root)) return Response.json({ generating: true }, { status: 409 });
   startGeneration(root);
+  let spill: ReturnType<typeof spillOversizedPrompt> | undefined;
   try {
     // One agent pass for the whole gallery. It reads cv.md and returns the
     // template-agnostic payload; it is NOT tailoring to any job, so no report,
@@ -140,9 +142,16 @@ export async function POST(req: Request) {
 
     const { spec, binPath } = resolved;
     const isClaude = body.cliId === "claude";
-    const args = isClaude ? claudeCliArgs({ kind: "cv-preview", prompt }) : spec.args(prompt);
+    const buildArgs = (p: string) => (isClaude ? claudeCliArgs({ kind: "cv-preview", prompt: p }) : spec.args(p));
     const codeRoot = resolveCodeRoot(process.cwd(), process.env);
-    const child = spawnHeadlessCli(binPath, args, { cwd: codeRoot, env: process.env }, { cliId: spec.id, capabilities: CAPS.localReadOnly });
+    spill = spillOversizedPrompt({
+      prompt,
+      buildArgs,
+      binPath,
+      fencing: { cliId: spec.id, capabilities: CAPS.localReadOnly },
+      root,
+    });
+    const child = spawnHeadlessCli(binPath, spill.args, { cwd: codeRoot, env: process.env }, { cliId: spec.id, capabilities: CAPS.localReadOnly });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
 
@@ -216,6 +225,7 @@ export async function POST(req: Request) {
     writeManifest(root, { cvHash: cvHash(cv), failed });
     return Response.json({ ok: true, rendered: names.length - failed.length, failed });
   } finally {
+    spill?.cleanup?.();
     endGeneration(root);
   }
 }
