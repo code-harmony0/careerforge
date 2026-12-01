@@ -49,10 +49,11 @@ export async function POST(req: Request) {
     brief?: unknown;
     evaluationSections?: unknown;
     jdText?: string;
+    confirmAgency?: boolean;
     ats?: unknown;
   }>(req);
   if (!body) return new Response(JSON.stringify({ error: "bad json" }), { status: 400 });
-  const { kind = "evaluate", input, cliId: requestedCliId, brief, jdText, ats } = body;
+  const { kind = "evaluate", input, cliId: requestedCliId, brief, jdText, confirmAgency, ats } = body;
   const evaluation = kind === "evaluate" ? parseEvaluationOptions(body.evaluationSections) : undefined;
   if (evaluation && !evaluation.ok) return Response.json({ error: evaluation.error }, { status: 400 });
   if (!input || !requestedCliId) {
@@ -280,6 +281,7 @@ export async function POST(req: Request) {
       prefetchedJd,
       closedEvidence,
       jdText: kind === "evaluate" && typeof jdText === "string" ? jdText.slice(0, 20_000) : undefined,
+      confirmAgency: kind === "evaluate" && confirmAgency === true,
       root: careerOpsRoot(),
     });
 

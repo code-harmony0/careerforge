@@ -603,6 +603,12 @@ body {
 #error-text {
   overflow-wrap: anywhere;
 }
+#error-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-top: 4px;
+}
 
 #empty-state {
   margin: 24px 16px;

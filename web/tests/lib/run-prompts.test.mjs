@@ -863,3 +863,18 @@ test("buildPrompt: prefetched text wins over a closure note, and neither changes
   const plain = buildPrompt({ kind: "evaluate", input: PREFETCH_URL, memory: "", today: "2026-08-04", closedEvidence: null });
   assert.match(plain, /Use WebFetch to read the posting/);
 });
+
+test("buildPrompt: confirmAgency instructs evaluate not to stop on agency_confirmation", () => {
+  const withoutConfirm = buildPrompt({ kind: "evaluate", input: PREFETCH_URL, memory: "", today: "2026-11-27" });
+  assert.doesNotMatch(withoutConfirm, /USER CONFIRMATION FOR THIS POSTING/);
+  for (const extra of [{}, { evaluationInstructions: "Run focused evaluation." }]) {
+    const withConfirm = buildPrompt({ kind: "evaluate", input: PREFETCH_URL, memory: "", today: "2026-11-27", confirmAgency: true, ...extra });
+    assert.match(withConfirm, /USER CONFIRMATION FOR THIS POSTING/);
+    assert.match(withConfirm, /do NOT stop on `agency_confirmation`/);
+    assert.ok(withConfirm.includes(`(${JSON.stringify(PREFETCH_URL)})`), "ties confirmation to the exact posting input");
+    assert.ok(
+      withConfirm.indexOf("USER CONFIRMATION FOR THIS POSTING") > withConfirm.indexOf("<<evaluation-gate>>"),
+      "per-posting confirmation must follow the generic gate contract",
+    );
+  }
+});

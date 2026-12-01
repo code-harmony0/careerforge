@@ -8,7 +8,8 @@ import { parseVerdict } from "./verdict.js";
 
 // callbacks:
 //   onStatus(label)              — a short human-readable progress line
-//   onDone({score, summary, reportNum, reportUrl})
+//   onDone({score, summary, reportNum, appN, reportUrl})
+//   onGated({reason, message, confirmationRequired}) — evaluation stopped on a review gate
 //   onError(message)
 //   onAborted()                  — signal was aborted (user hit Stop); not an error
 //
@@ -20,13 +21,13 @@ import { parseVerdict } from "./verdict.js";
 // ReadableStream, whose cancel() (web/src/app/api/run/route.ts) kills the
 // underlying CLI child process — so Stop actually stops the work, not just
 // the UI.
-export async function runEvaluate({ serverUrl, cliId, url, jdText, signal, onStatus, onDone, onError, onAborted }) {
+export async function runEvaluate({ serverUrl, cliId, url, jdText, confirmAgency = false, signal, onStatus, onDone, onGated, onError, onAborted }) {
   let res;
   try {
     res = await fetch(`${serverUrl}/api/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "evaluate", input: url, cliId, jdText }),
+      body: JSON.stringify({ kind: "evaluate", input: url, cliId, jdText, ...(confirmAgency ? { confirmAgency: true } : {}) }),
       signal,
     });
   } catch (e) {
@@ -58,6 +59,7 @@ export async function runEvaluate({ serverUrl, cliId, url, jdText, signal, onSta
   let verdictLine = "";
   let serverScore = null;
   let serverSummary = "";
+  let sawDone = false;
   let reportNum; // the REPORT FILE number (reports/{n}-...md) — for pdf/cover job `input`
   let appN; // the TRACKER ROW number — separate, diverging counter (see career-ops.ts's
   // findApplicationByReportNum) — for anything that navigates/writes by application #
@@ -98,10 +100,25 @@ export async function runEvaluate({ serverUrl, cliId, url, jdText, signal, onSta
           phase = "Writing the report…";
           onStatus(phase);
         } else if (ev.type === "done") {
+          sawDone = true;
           if (typeof ev.reportNum === "string") reportNum = ev.reportNum;
           if (typeof ev.appN === "string") appN = ev.appN;
           if (typeof ev.score === "number" && !Number.isNaN(ev.score)) serverScore = ev.score;
           if (typeof ev.summary === "string") serverSummary = ev.summary;
+        } else if (ev.type === "gated") {
+          const message = typeof ev.message === "string" && ev.message.trim()
+            ? ev.message.trim()
+            : "Evaluation stopped for review.";
+          if (typeof onGated === "function") {
+            onGated({
+              reason: typeof ev.reason === "string" ? ev.reason : "needs_confirmation",
+              message,
+              confirmationRequired: ev.confirmationRequired !== false,
+            });
+          } else {
+            onError(message);
+          }
+          return;
         } else if (ev.type === "error") {
           onError(ev.msg || "Evaluation failed.");
           return;
@@ -120,6 +137,10 @@ export async function runEvaluate({ serverUrl, cliId, url, jdText, signal, onSta
   const parsed = parseVerdict(verdictLine || text);
   const score = serverScore != null ? serverScore : parsed.score;
   const summary = serverSummary || parsed.summary || "";
+  if (!sawDone && score == null) {
+    onError("Evaluation ended before finishing. Please retry.");
+    return;
+  }
   // /pipeline/{n} navigation wants the application (row) number, not the
   // report file number — they usually coincide but are separate counters
   // that can diverge (see career-ops.ts's findApplicationByReportNum). Fall

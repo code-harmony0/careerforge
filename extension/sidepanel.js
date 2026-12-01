@@ -78,6 +78,7 @@ const els = {
   errorCard: document.getElementById("error-card"),
   errorText: document.getElementById("error-text"),
   retry: document.getElementById("retry"),
+  errorFill: document.getElementById("error-fill"),
   emptyState: document.getElementById("empty-state"),
   landingEvaluate: document.getElementById("landing-evaluate"),
   landingApply: document.getElementById("landing-apply"),
@@ -117,6 +118,12 @@ function setEvalState(state) {
   els.statusRow.classList.toggle("hidden", state !== "evaluating");
   els.resultCard.classList.toggle("hidden", state !== "result");
   els.errorCard.classList.toggle("hidden", state !== "error");
+  if (state === "error") {
+    const hasCapture = Boolean(activeCapture?.url);
+    const hasHttpUrl = Boolean(activeCapture?.url && /^https?:\/\//i.test(activeCapture.url));
+    els.retry?.classList.toggle("hidden", !hasCapture);
+    els.errorFill?.classList.toggle("hidden", !hasHttpUrl);
+  }
   els.emptyState.classList.toggle("hidden", state !== "idle");
   if (state !== "result") hideCachedNotice();
 }
@@ -289,6 +296,7 @@ async function startEvaluate(capture, { force = false } = {}) {
     // The tab is already rendered and often login-walled; send its text so the
     // server never has to (and can't) re-fetch it.
     jdText,
+    confirmAgency: true,
     signal: evalController.signal,
     onStatus: (label) => {
       els.statusText.textContent = label;
@@ -316,22 +324,36 @@ async function startEvaluate(capture, { force = false } = {}) {
           title: deriveTitle({ capture, evalResult: { score, summary } }),
         });
       } else {
-        els.errorText.textContent = "Evaluation finished, but no numeric score was produced. Please retry.";
+        const msg = "Evaluation finished, but no numeric score was produced. Please retry.";
+        els.errorText.textContent = msg;
         setEvalState("error");
-        updateCurrentSession({ evalState: "error" });
+        updateCurrentSession({ evalState: "error", errorMessage: msg });
       }
+    },
+    onGated: ({ reason, message }) => {
+      evalController = null;
+      const prefix = reason === "agency_confirmation"
+        ? "Agency confirmation needed"
+        : reason === "dealbreaker"
+          ? "Stopped on dealbreaker"
+          : "Needs review";
+      const msg = `${prefix}: ${message}`;
+      els.errorText.textContent = msg;
+      setEvalState("error");
+      updateCurrentSession({ evalState: "error", errorMessage: msg });
     },
     onError: (msg) => {
       evalController = null;
       els.errorText.textContent = msg;
       setEvalState("error");
-      updateCurrentSession({ evalState: "error" });
+      updateCurrentSession({ evalState: "error", errorMessage: msg });
     },
     onAborted: () => {
       evalController = null;
-      els.errorText.textContent = "Evaluation stopped.";
+      const msg = "Evaluation stopped.";
+      els.errorText.textContent = msg;
       setEvalState("error");
-      updateCurrentSession({ evalState: "error" });
+      updateCurrentSession({ evalState: "error", errorMessage: msg });
     },
   });
 }
@@ -847,7 +869,8 @@ async function lookupCompanyByReport(reportNum) {
     const r = await fetch(`${serverUrl}/api/report?n=${encodeURIComponent(reportNum)}`);
     if (!r.ok) return "";
     const data = await r.json();
-    return data?.app?.company || "";
+    const company = data?.app?.company || "";
+    return company === "?" ? (data?.app?.via || "") : company;
   } catch {
     return "";
   }
@@ -979,15 +1002,18 @@ els.actionPanelStop.addEventListener("click", () => actionController?.abort());
 
 els.evaluateAnyway.addEventListener("click", () => startEvaluate(activeCapture));
 els.retry.addEventListener("click", () => activeCapture && startEvaluate(activeCapture));
+els.errorFill?.addEventListener("click", () => activeCapture && draftFormForUrl(activeCapture.url, activeCapture.tabId));
 els.stopEval.addEventListener("click", () => {
   if (evalController) {
     evalController.abort();
     evalController = null;
   }
-  els.errorText.textContent = "Evaluation stopped.";
+  const msg = "Evaluation stopped.";
+  els.errorText.textContent = msg;
   setEvalState("error");
   if (currentSession) {
     currentSession.evalState = "error";
+    currentSession.errorMessage = msg;
     saveSession(currentSession);
   }
 });
@@ -1226,6 +1252,9 @@ async function loadAndRestoreSession(session) {
         setEvalState(session.evalState);
       }
     } else {
+      if (session.evalState === "error") {
+        els.errorText.textContent = session.errorMessage || "Evaluation did not complete. Please retry.";
+      }
       setEvalState(session.evalState);
     }
   } else {
@@ -1581,12 +1610,16 @@ async function executeEnvelope(env) {
       cliId,
       url: evalInput,
       jdText: capturedText,
+      confirmAgency: true,
       onStatus: (label) => {
         link.textContent = label;
       },
       onDone: ({ score, summary, reportUrl }) => {
         link.textContent = score != null ? `Score: ${score}/5${summary ? ` — ${summary}` : ""}` : "Done — no score line found.";
         if (reportUrl) addActionLink(`Open report → ${reportUrl}`, () => chrome.tabs.create({ url: reportUrl }));
+      },
+      onGated: ({ message }) => {
+        link.textContent = `Needs review: ${message}`;
       },
       onError: (msg) => {
         link.textContent = `Error: ${msg}`;
