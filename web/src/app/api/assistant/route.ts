@@ -13,7 +13,7 @@ import { fencingReport } from "@/lib/cli-fencing.mjs";
 import { saveChatImage, deleteChatImage } from "@/lib/chat-attachment.mjs";
 import { readPersonalizationState } from "@/lib/personalization-file.mjs";
 import { readJsonObject } from "@/lib/json-body";
-import { createKimiStderrFilter } from "@/lib/run-cli-support.mjs";
+import { createKimiStderrFilter, createStreamTextParser } from "@/lib/run-cli-support.mjs";
 
 // Deny list DERIVED, never hand-written: every one of the six advisor argvs
 // that spelled its own omitted MultiEdit, which --permission-mode acceptEdits
@@ -38,7 +38,8 @@ async function personalizationGeneric(): Promise<string[] | null> {
 
 export const runtime = "nodejs"; // child_process (spawn) requires the Node runtime
 export const dynamic = "force-dynamic";
-export const maxDuration = 120;
+export const maxDuration = 300;
+const ASSISTANT_TIMEOUT_MS = 240_000;
 
 type Msg = { role: "user" | "assistant"; content: string };
 
@@ -75,6 +76,7 @@ export async function POST(req: Request) {
   // clearly sent with no idea why it never arrived. imageWarning surfaces
   // that reason as the first thing the user sees instead.
   const isClaude = cliId === "claude";
+  const isAntigravity = cliId === "antigravity" && typeof spec.streamArgs === "function";
   let imagePath: string | undefined;
   let imageWarning: string | undefined;
   if (body.image) {
@@ -152,7 +154,9 @@ export async function POST(req: Request) {
         "--disallowedTools",
         ADVISOR_SCOPE.disallowed,
       ]
-    : spec.args(p));
+    : isAntigravity
+      ? spec.streamArgs!(p)
+      : spec.args(p));
 
   // The advisor reads and fetches but must never write — the same intent the
   // Claude branch spells as Read,WebFetch,Glob,Grep with Bash/Write/Edit denied.
@@ -194,18 +198,20 @@ export async function POST(req: Request) {
   // the child's late handlers run — otherwise they enqueue onto an already-closed
   // controller and throw an uncaught "Controller is already closed" (see #1155).
   let closed = false;
+  let timedOut = false;
+  let sawStderrError = false;
   let killer: ReturnType<typeof setTimeout> | undefined;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      let buf = "";
       let emitted = false;
       killer = setTimeout(() => {
+        timedOut = true;
         try {
           child.kill("SIGTERM");
         } catch {
           /* ignore */
         }
-      }, 90_000);
+      }, ASSISTANT_TIMEOUT_MS);
       const safeClose = () => {
         if (!closed) {
           closed = true;
@@ -234,6 +240,16 @@ export async function POST(req: Request) {
       const emit = (s: string) => {
         if (safeEnqueue(s)) emitted = true;
       };
+      const streamParser = (isClaude || isAntigravity)
+        ? createStreamTextParser({
+            cliId,
+            onText: emit,
+            onError: (err) => {
+              sawStderrError = true;
+              safeEnqueue(`\n[${spec.name}] ${err}\n`);
+            },
+          })
+        : null;
       // Same honesty as /api/run: a runtime with no verified fencing mechanism
       // runs with its default access, and that must be visible rather than
       // inferred from which CLI happens to be selected (#2507). This stream is
@@ -249,47 +265,45 @@ export async function POST(req: Request) {
       child.stderr.setEncoding("utf8");
       child.stdout.on("data", (d: string) => {
         if (closed) return;
-        if (!isClaude) {
+        if (!streamParser) {
           emit(d.toString());
           return;
         }
-        // line-buffered NDJSON → emit only assistant text deltas
-        buf += d.toString();
-        let nl: number;
-        while ((nl = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          try {
-            const obj = JSON.parse(line);
-            if (obj.type === "stream_event" && obj.event?.type === "content_block_delta") {
-              const text = obj.event.delta?.text;
-              if (typeof text === "string") emit(text);
-            }
-          } catch {
-            /* partial / non-json line — skip */
-          }
-        }
+        streamParser.push(d.toString());
       });
       child.stderr.on("data", (d: string) => {
+        if (timedOut) return;
         const s = d.toString();
         if (kimiStderr) {
           const errors = kimiStderr.push(s);
-          if (errors) safeEnqueue(`\n[${spec.name}] ${errors}\n`);
+          if (errors) {
+            sawStderrError = true;
+            safeEnqueue(`\n[${spec.name}] ${errors}\n`);
+          }
           return;
         }
         if (/error|not found|denied|fatal/i.test(s)) {
+          sawStderrError = true;
           safeEnqueue(`\n[${spec.name}] ${s.trim()}\n`);
         }
       });
       child.on("error", (e) => {
+        sawStderrError = true;
         safeEnqueue(`\n[error launching ${spec.name}: ${e.message}]`);
         safeClose();
       });
       child.on("close", () => {
+        streamParser?.flush();
         const kimiTail = kimiStderr?.flush();
-        if (kimiTail) safeEnqueue(`\n[${spec.name}] ${kimiTail}\n`);
-        if (!emitted) {
+        if (kimiTail && !timedOut) {
+          sawStderrError = true;
+          safeEnqueue(`\n[${spec.name}] ${kimiTail}\n`);
+        }
+        if (timedOut) {
+          safeEnqueue(
+            `\n\n_(Timed out after ${Math.round(ASSISTANT_TIMEOUT_MS / 1000)}s before ${spec.name} finished — try a shorter question or re-run.)_`,
+          );
+        } else if (!emitted && !sawStderrError) {
           safeEnqueue("_(no output — is the CLI authenticated?)_");
         }
         safeClose();

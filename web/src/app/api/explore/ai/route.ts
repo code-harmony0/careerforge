@@ -10,7 +10,7 @@ import { makeKnownOfferFilter } from "@/lib/explore-ai";
 import { CAPS } from "@/lib/worker-capabilities.mjs";
 import { scopeFrom } from "@/lib/claude-invocation.mjs";
 import { fencingReport } from "@/lib/cli-fencing.mjs";
-import { createKimiStderrFilter } from "@/lib/run-cli-support.mjs";
+import { createKimiStderrFilter, createStreamTextParser } from "@/lib/run-cli-support.mjs";
 import { codexFencingSupported } from "@/lib/cli-fencing-probe.mjs";
 import { spillOversizedPrompt } from "@/lib/oversized-prompt.mjs";
 import { readJsonObject } from "@/lib/json-body";
@@ -90,6 +90,7 @@ export async function POST(req: Request) {
 
   const isClaude = cliId === "claude";
   const isCodex = cliId === "codex";
+  const isAntigravity = cliId === "antigravity" && typeof spec.streamArgs === "function";
 
   if (isCodex && !(await codexFencingSupported(binPath, { alsoRequiresInExec: [...CODEX_ISOLATION_FLAGS, CODEX_OUTPUT_FLAG] }))) {
     return Response.json(
@@ -162,7 +163,9 @@ export async function POST(req: Request) {
           codexResultFile!,
           p,
         ]
-      : spec.args(p);
+      : isAntigravity
+        ? spec.streamArgs!(p)
+        : spec.args(p);
 
   // POSIX detached children become process-group leaders. Keeping stdio
   // piped means Node still tracks the Codex process normally.
@@ -225,6 +228,8 @@ export async function POST(req: Request) {
   // the child's late handlers run — otherwise they enqueue onto an already-closed
   // controller and throw an uncaught "Controller is already closed" (see #1155).
   let closed = false;
+  let timedOut = false;
+  let sawStderrError = false;
   let killer: ReturnType<typeof setTimeout> | undefined;
   let forceKill: ReturnType<typeof setTimeout> | undefined;
 
@@ -285,10 +290,10 @@ export async function POST(req: Request) {
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      let buf = "";
       let emitted = false;
       let codexStderr = "";
       killer = setTimeout(() => {
+        timedOut = true;
         terminateChild();
       }, 480_000);
       const safeClose = () => {
@@ -322,6 +327,16 @@ export async function POST(req: Request) {
         emitted = true;
         safeEnqueue(knownFilter.feed(s));
       };
+      const streamParser = (isClaude || isAntigravity)
+        ? createStreamTextParser({
+            cliId,
+            onText: emitAi,
+            onError: (err) => {
+              sawStderrError = true;
+              safeEnqueue(`\n[${spec.name}] ${err}\n`);
+            },
+          })
+        : null;
       // Same honesty as /api/run: a runtime with no verified fencing mechanism
       // runs with its default access, and that must be visible rather than
       // inferred from which CLI happens to be selected (#2507). This stream is
@@ -342,26 +357,11 @@ export async function POST(req: Request) {
         // process completion. Drain but do not forward its console transcript.
         if (isCodex) return;
 
-        if (!isClaude) {
+        if (!streamParser) {
           emitAi(d.toString());
           return;
         }
-        buf += d.toString();
-        let nl: number;
-        while ((nl = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          try {
-            const obj = JSON.parse(line);
-            if (obj.type === "stream_event" && obj.event?.type === "content_block_delta") {
-              const text = obj.event.delta?.text;
-              if (typeof text === "string") emitAi(text);
-            }
-          } catch {
-            /* partial / non-json line — skip */
-          }
-        }
+        streamParser.push(d.toString());
       });
       child.stderr.on("data", (d: string) => {
         const s = d.toString();
@@ -374,16 +374,23 @@ export async function POST(req: Request) {
           return;
         }
 
+        if (timedOut) return;
+
         if (kimiStderr) {
           const errors = kimiStderr.push(s);
-          if (errors) safeEnqueue(`\n[${spec.name}] ${errors}\n`);
+          if (errors) {
+            sawStderrError = true;
+            safeEnqueue(`\n[${spec.name}] ${errors}\n`);
+          }
           return;
         }
         if (/error|not found|denied|fatal/i.test(s)) {
+          sawStderrError = true;
           safeEnqueue(`\n[${spec.name}] ${s.trim()}\n`);
         }
       });
       child.on("error", (e) => {
+        sawStderrError = true;
         safeEnqueue(`
 [error launching ${spec.name}: ${e.message}]`);
         spill?.cleanup?.();
@@ -393,8 +400,12 @@ export async function POST(req: Request) {
 
       child.on("close", (code) => {
         clearTerminationTimers();
+        streamParser?.flush();
         const kimiTail = kimiStderr?.flush();
-        if (kimiTail) safeEnqueue(`\n[${spec.name}] ${kimiTail}\n`);
+        if (kimiTail && !timedOut) {
+          sawStderrError = true;
+          safeEnqueue(`\n[${spec.name}] ${kimiTail}\n`);
+        }
         // The worker is gone, so its spilled prompt is no longer needed.
         spill?.cleanup?.();
 
@@ -460,7 +471,13 @@ export async function POST(req: Request) {
         }
 
         safeEnqueue(knownFilter.flush());
-        if (!emitted) safeEnqueue("_(no output — is the CLI authenticated?)_");
+        if (timedOut) {
+          safeEnqueue(
+            `\n\n_(Timed out after 480s before ${spec.name} finished — try narrowing the search or re-running.)_`,
+          );
+        } else if (!emitted && !sawStderrError) {
+          safeEnqueue("_(no output — is the CLI authenticated?)_");
+        }
         safeClose();
       });
     },

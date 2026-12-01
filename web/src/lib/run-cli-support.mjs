@@ -699,3 +699,55 @@ export function createAgentTextJoiner() {
   };
 }
 
+/**
+ * Incrementally parses NDJSON output from streaming CLIs (Claude / Antigravity)
+ * into assistant text deltas and surfaced stream errors.
+ *
+ * @param {{ cliId: string, onText: (text: string) => void, onError?: (error: string) => void }} options
+ * @returns {{ push: (chunk: string) => void, flush: () => void }}
+ */
+export function createStreamTextParser({ cliId, onText, onError }) {
+  let buf = "";
+  const joinAntigravity = createAgentTextJoiner();
+
+  const processLine = (raw) => {
+    const line = raw.trim();
+    if (!line) return;
+    if (cliId === "claude") {
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "stream_event" && obj.event?.type === "content_block_delta") {
+          const text = obj.event.delta?.text;
+          if (typeof text === "string" && text) onText(text);
+        }
+      } catch {
+        /* partial / non-json line — skip */
+      }
+      return;
+    }
+    if (cliId === "antigravity") {
+      const ev = parseAntigravityEvent(line);
+      if (!ev) return;
+      const text = joinAntigravity(ev);
+      if (text) onText(text);
+      if (ev.error) onError?.(ev.error);
+    }
+  };
+
+  return {
+    push(chunk) {
+      buf += String(chunk);
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        processLine(line);
+      }
+    },
+    flush() {
+      if (buf.trim()) processLine(buf);
+      buf = "";
+    },
+  };
+}
+
